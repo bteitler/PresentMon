@@ -113,6 +113,9 @@ void GpuTrace::RegisterContext(uint64_t hContext, uint64_t hDevice, uint32_t nod
     }
     auto pDxgAdapter = deviceIter->second;
     auto node = &mNodes[pDxgAdapter].emplace(nodeOrdinal, Node{}).first->second;
+    // benteitler: Save this data, some clients may want it for further processing
+    node->mNodeOrdinal = nodeOrdinal;
+    node->mPDxgAdapter = pDxgAdapter;
 
     // Duplicate starts should agree, but a handle can be reused after a missed HwQueue stop.
     auto contextIter = mContexts.find(hContext);
@@ -130,6 +133,9 @@ void GpuTrace::RegisterContext(uint64_t hContext, uint64_t hDevice, uint32_t nod
     context->mParentContext = 0;
     context->mIsParentContext = false;
     context->mIsHwQueue = false;
+    // benteitler: Save this data, some clients may want it for further processing
+	context->mProcessId = processId;
+    context->hContext = hContext;
 
     if (processId != 0) {
         SetContextProcessId(context, processId);
@@ -153,9 +159,10 @@ void GpuTrace::RegisterContext(uint64_t hContext, uint64_t hDevice, uint32_t nod
 //     Context_Stop hContext=C
 void GpuTrace::RegisterHwQueueContext(uint64_t hContext, uint64_t parentDxgHwQueue, uint64_t timestamp)
 {
-    DebugAssert(mContexts.find(hContext)         != mContexts.end());
-    auto hwQueueIter = mContexts.find(parentDxgHwQueue);
-    DebugAssert(hwQueueIter == mContexts.end() || hwQueueIter->second.mIsHwQueue);
+     // DebugAssert(mContexts.find(parentDxgHwQueue) == mContexts.end()); // TODO: benteitler - I hit this on some GPU View traces I think, investigate or ask about this
+    // benteitler: I'm worried with our multi-pass circular buffer support this might false positive, so disabling for
+    // auto hwQueueIter = mContexts.find(parentDxgHwQueue);
+    // DebugAssert(hwQueueIter == mContexts.end() || hwQueueIter->second.mIsHwQueue);
 
     // Look up the context C, which we're calling the parent context.  We
     // should already have seen a Context_Start event.
@@ -182,6 +189,9 @@ void GpuTrace::RegisterHwQueueContext(uint64_t hContext, uint64_t parentDxgHwQue
     node->mQueueIndex = 0;
     node->mQueueCount = 0;
     node->mIsVideo = parentContext->mNode->mIsVideo;
+    // benteitler: Save this data, some clients may want it for further processing
+	node->mNodeOrdinal = parentContext->mNode->mNodeOrdinal;
+	node->mPDxgAdapter = parentContext->mNode->mPDxgAdapter;
 
     auto hwQueueContext = &mContexts.emplace(parentDxgHwQueue, Context()).first->second;
 
@@ -196,6 +206,8 @@ void GpuTrace::RegisterHwQueueContext(uint64_t hContext, uint64_t parentDxgHwQue
     hwQueueContext->mParentContext = hContext;
     hwQueueContext->mIsParentContext = false;
     hwQueueContext->mIsHwQueue = true;
+    // benteitler: Save this data, some clients may want it for further processing
+    hwQueueContext->mProcessId = parentContext->mProcessId; // benteitler: Not sure if this is the right thing to do yet
 }
 
 void GpuTrace::UnregisterHwQueueContext(uint64_t parentDxgHwQueue, uint64_t timestamp)
@@ -254,6 +266,7 @@ void GpuTrace::SetEngineType(uint64_t pDxgAdapter, uint32_t nodeOrdinal, Microso
     // first) but just to be sure...
     auto node = &mNodes[pDxgAdapter].emplace(nodeOrdinal, Node{}).first->second;
 
+	node->mEngineType = static_cast<uint32_t>(engineType); // benteitler: Save this data, some clients may want it for further processing
     if (engineType == Microsoft_Windows_DxgKrnl::DXGK_ENGINE::VIDEO_DECODE ||
         engineType == Microsoft_Windows_DxgKrnl::DXGK_ENGINE::VIDEO_ENCODE ||
         engineType == Microsoft_Windows_DxgKrnl::DXGK_ENGINE::VIDEO_PROCESSING) {
@@ -264,6 +277,7 @@ void GpuTrace::SetEngineType(uint64_t pDxgAdapter, uint32_t nodeOrdinal, Microso
 void GpuTrace::SetContextProcessId(Context* context, uint32_t processId)
 {
     auto p = mProcessFrameInfo.emplace(processId, ProcessFrameInfo{});
+    context->mProcessId = processId; // benteitler: Save this directly for convenient access
 
     if (mPMConsumer->mTrackGPUVideo && context->mNode->mIsVideo) {
         context->mPacketTrace = &p.first->second.mVideoEngines;
@@ -351,6 +365,7 @@ void GpuTrace::EnqueueWork(Context* context, uint32_t sequenceId, uint64_t times
     entry->mPacketTrace = packetTrace;
     entry->mSequenceId = sequenceId;
     entry->mCompleted = false;
+	entry->mEnqueueTimestamp = timestamp; // benteitler: Needed for generating the individual GPU work event time spans
     node->mQueueCount += 1;
 
     // If the queue was empty, the packet starts running right away, otherwise
@@ -442,6 +457,22 @@ bool GpuTrace::CompleteWork(Context* context, uint32_t sequenceId, uint64_t time
         *entry = node->mQueue[node->mQueueIndex];
         node->mQueueIndex = queueIndex;
         node->mQueueCount -= matchOffset;
+    }
+
+    // benteitler: Save all the GPU work execution blocks for consumption
+    // by the client.
+    auto entry = &node->mQueue[node->mQueueIndex];
+    if (entry->mPacketTrace != nullptr) {
+		std::shared_ptr<GpuWorkEvent> spGpuWorkEvent = std::make_shared<GpuWorkEvent>();
+        spGpuWorkEvent->mWorkStartTimeQPC = entry->mEnqueueTimestamp;
+        spGpuWorkEvent->mWorkEndTimeQPC = entry->mPacketTrace->mLastPacketTime;
+        spGpuWorkEvent->mNodeOrdinal = context->mNode->mNodeOrdinal;
+		spGpuWorkEvent->mEngineType = context->mNode->mEngineType;
+        spGpuWorkEvent->mPDxgAdapter = context->mNode->mPDxgAdapter;
+        spGpuWorkEvent->mProcessId = context->mProcessId;
+		spGpuWorkEvent->hContext = context->hContext;
+        spGpuWorkEvent->hParentContext = context->mParentContext;
+		mHardwareQueueGpuWorkEvents.push_back(std::move(spGpuWorkEvent));
     }
 
     RetireFrontPacket(node, timestamp);

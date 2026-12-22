@@ -4,11 +4,13 @@
 
 #include <stdint.h>
 #include <unordered_map>
+#include <vector> // benteitler: Added for storing GPU work events
 
 #include "etw/Microsoft_Windows_DxgKrnl.h"
 
 struct PresentEvent;
 struct PMTraceConsumer;
+struct GpuWorkEvent;
 
 class GpuTrace final {
     // PacketTrace is the execution information for each process' frame.
@@ -29,11 +31,15 @@ class GpuTrace final {
             PacketTrace* mPacketTrace;      // Frame trace for this packet
             uint32_t mSequenceId;           // Sequence ID for this packet
             bool mCompleted;                // Flag to signal that the packet completed out-of-order
+			uint64_t mEnqueueTimestamp;     // QPC when this packet was enqueued
         };
         std::vector<EnqueuedPacket> mQueue; // Ring buffer of current enqueued packets
         uint32_t mQueueIndex;               // Index into mQueue for currently-running packet
         uint32_t mQueueCount;               // Number of enqueued packets
         bool mIsVideo;
+        uint32_t mNodeOrdinal; // benteitler: Added for convenient access
+		uint64_t mPDxgAdapter; // benteitler: Added for convenient access
+		uint32_t mEngineType;  // benteitler: Added for convenient access
     };
 
     // Context is a process' gpu context, mapping a PacketTrace to a
@@ -44,6 +50,8 @@ class GpuTrace final {
         uint64_t mParentContext;
         bool mIsParentContext;
         bool mIsHwQueue;
+		uint32_t mProcessId; // benteitler: Added for convenient access
+		uint64_t hContext;   // benteitler: Added for convenient access
     };
 
     // State for tracking GPU execution per-frame, per-process
@@ -81,6 +89,8 @@ class GpuTrace final {
     void PrintRunningContexts() const;
 
 public:
+    std::vector<std::shared_ptr<GpuWorkEvent>> mHardwareQueueGpuWorkEvents; // benteitler: Flattened individual GPU work events for client consumption
+
     explicit GpuTrace(PMTraceConsumer* pmConsumer);
     GpuTrace(const GpuTrace& t) = delete;
     GpuTrace& operator=(const GpuTrace& t) = delete;

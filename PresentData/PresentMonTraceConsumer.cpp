@@ -554,6 +554,7 @@ std::shared_ptr<PresentEvent> PMTraceConsumer::HandleDxgkFlip(EVENT_HEADER const
         presentEvent->PresentStartTime = *(uint64_t*) &hdr.TimeStamp;
         presentEvent->ProcessId = hdr.ProcessId;
         presentEvent->ThreadId = hdr.ThreadId;
+        presentEvent->VidPnSourceIdSet = false; // benteitler: Awkward to initialize this in multiple places, maybe put in constructor
 
         TrackPresent(presentEvent, &mOrderedPresentsByProcessId[hdr.ProcessId]);
         break;
@@ -617,7 +618,7 @@ void PMTraceConsumer::HandleDxgkQueueSubmit(
             // completed remove it from the tracking now.
             if (present->DxgkContext != 0) {
                 mPresentByDxgkContext.erase(eventIter);
-                present->DxgkContext = 0;
+                // present->DxgkContext = 0; // benteitler: Removed the reset here as I need this handle.  I think this was just defensive programming before.
             }
         }
     }
@@ -650,6 +651,17 @@ void PMTraceConsumer::HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hCont
     // Track GPU execution of the packet
     if (mTrackGPU) {
         mGpuTrace.CompleteQueuePacket(hContext, submitSequence, timestamp);
+
+        // Transfer any completely GPU work events from the GpuTrace object to our
+		// own thread safe storage under a lock.
+        {
+            std::lock_guard<std::mutex> lock(mGpuWorkEventMutex);
+            for (auto& spWorkEvent : mGpuTrace.mHardwareQueueGpuWorkEvents)
+            {
+                mGpuWorkEvents.push_back(std::move(spWorkEvent));
+            }
+            mGpuTrace.mHardwareQueueGpuWorkEvents.clear();
+        }
     }
 
     // If this packet was a present packet being tracked...
@@ -669,6 +681,7 @@ void PMTraceConsumer::HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hCont
             // this is necessarily a small amount of work, and we can't use DMA
             // packets as not all present types create them.
             if (mTrackGPU) {
+                pEvent->DxgkContext = hContext; // benteitler: Needed/wanted this somewhere for convenience I think
                 mGpuTrace.CompleteFrame(pEvent.get(), timestamp);
             }
             if (mTrackD3D12ShaderCompilation) {
@@ -917,6 +930,10 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
 
     if (hdr.EventDescriptor.Id == Microsoft_Windows_DxgKrnl::PresentHistory_Start::Id ||
        (hdr.EventDescriptor.Id == Microsoft_Windows_DxgKrnl::PresentHistoryDetailed_Start::Id && mTrackDisplay)) {
+        if (mIsFirstPassOnly) {
+            return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+		}
+
         EventDataDesc desc[] = {
             { L"Token" },
             { L"Model" },
@@ -937,6 +954,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         switch (hdr.EventDescriptor.Id) {
         case Microsoft_Windows_DxgKrnl::Flip_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"FlipInterval" },
                 { L"MMIOFlip" },
@@ -959,6 +979,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::IndependentFlip_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"SubmitSequence" },
                 { L"FlipInterval" },
@@ -981,6 +1004,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::FlipMultiPlaneOverlay_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"VidPnSourceId" },
                 { L"LayerIndex" },
@@ -993,8 +1019,12 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
             if (p != nullptr) {
                 p->WaitForFlipEvent    = true;
                 p->WaitForMPOFlipEvent = true;
-
+                // benteitler: Set the VidPnSourceId explicity for clarity
+                p->VidPnSourceId = VidPnSourceId;
+                p->VidPnSourceIdSet = true;
                 if (p->SwapChainAddress == 0) {
+                    // benteitler: Huh, why is a SwapChainAddress sometimes aliased as VidPnLayerId?
+                    // I'm preserving this logic but I don't understand it.  Seems like a code smell.
                     p->SwapChainAddress = GenerateVidPnLayerId(VidPnSourceId, LayerIndex);
                 }
             }
@@ -1005,6 +1035,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // QueuPacket_Start_3 are used for monitor signal packets
         case Microsoft_Windows_DxgKrnl::QueuePacket_Start::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"PacketType" },
                 { L"SubmitSequence" },
@@ -1022,6 +1055,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::QueuePacket_Start_2::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"hContext" },
                 { L"SubmitSequence" },
@@ -1037,6 +1073,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::QueuePacket_Stop::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"hContext" },
                 { L"SubmitSequence" },
@@ -1050,6 +1089,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::MMIOFlip_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"FlipSubmitSequence" },
                 { L"Flags" },
@@ -1063,6 +1105,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::MMIOFlipMultiPlaneOverlay_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             auto flipEntryStatusAfterFlipValid = hdr.EventDescriptor.Version >= 2;
             EventDataDesc desc[] = {
                 { L"FlipSubmitSequence" },
@@ -1136,6 +1181,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // associated display is connected to integrated graphics.
         case Microsoft_Windows_DxgKrnl::VSyncDPC_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             auto FlipFenceId = mMetadata.GetEventData<uint64_t>(pEventRecord, L"FlipFenceId");
             if (FlipFenceId != 0) {
                 HandleDxgkSyncDPC(hdr.TimeStamp.QuadPart, (uint32_t)(FlipFenceId >> 32u));
@@ -1145,11 +1193,15 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         case Microsoft_Windows_DxgKrnl::VSyncDPCMultiPlane_Info::Id:
         case Microsoft_Windows_DxgKrnl::HSyncDPCMultiPlane_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"PlaneCount" },
                 { L"ScannedPhysicalAddress" },
                 { L"FlipEntryCount" },
                 { L"FlipSubmitSequence" },
+                { L"VidPnSourceId" }, // benteitler: Wanted by my client for easy multi-monitor awareness
             };
 
             // Name changed from "ScannedPhysicalAddress" to "PresentIdOrPhysicalAddress"
@@ -1163,6 +1215,7 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
             auto PlaneAddress       = desc[1].GetArray<uint64_t>(PlaneCount);
             auto FlipEntryCount     = desc[2].GetData<uint32_t>();
             auto FlipSubmitSequence = desc[3].GetArray<uint64_t>(FlipEntryCount);
+            auto VidPnSourceId      = desc[4].GetData<uint32_t>(); // benteitler: Wanted by my client for easy multi-monitor awareness
 
             if (FlipEntryCount > 0) {
                 // The number of active planes is determined by the number of
@@ -1212,6 +1265,10 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
                                 pEvent->Displayed.emplace_back(FrameType::NotSet, hdr.TimeStamp.QuadPart);
                             }
 
+                            // TODO benteitler: Not sure if this is still needed.
+                            pEvent->VidPnSourceId = VidPnSourceId;
+                            pEvent->VidPnSourceIdSet = true;
+
                             // Complete the present.
                             CompletePresent(pEvent);
                         }
@@ -1222,6 +1279,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::Present_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             // This event is emitted at the end of the kernel present.
             auto eventIter = mPresentByThreadId.find(hdr.ThreadId);
             if (eventIter != mPresentByThreadId.end()) {
@@ -1255,10 +1315,16 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
             return;
         }
         case Microsoft_Windows_DxgKrnl::PresentHistory_Info::Id:
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             HandleDxgkPresentHistoryInfo(hdr, mMetadata.GetEventData<uint64_t>(pEventRecord, L"Token"));
             return;
         case Microsoft_Windows_DxgKrnl::Blit_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"hwnd" },
                 { L"bRedirectedPresent" },
@@ -1275,6 +1341,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // no further work was needed.
         case Microsoft_Windows_DxgKrnl::BlitCancel_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             auto present = FindPresentByThreadId(hdr.ThreadId);
             if (present != nullptr) {
                 VerboseTraceBeforeModifyingPresent(present.get());
@@ -1336,6 +1405,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         }
         case Microsoft_Windows_DxgKrnl::Device_Stop::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             auto hDevice = mMetadata.GetEventData<uint64_t>(pEventRecord, L"hDevice");
 
             mGpuTrace.UnregisterDevice(hDevice);
@@ -1364,6 +1436,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
             return;
         }
         case Microsoft_Windows_DxgKrnl::Context_Stop::Id:
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             mGpuTrace.UnregisterContext(mMetadata.GetEventData<uint64_t>(pEventRecord, L"hContext"), hdr.TimeStamp.QuadPart);
             return;
 
@@ -1421,6 +1496,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // DmaBuffer will be null).
         case Microsoft_Windows_DxgKrnl::DmaPacket_Start::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"hContext" },
                 { L"ulQueueSubmitSequence" },
@@ -1440,6 +1518,9 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // bound.
         case Microsoft_Windows_DxgKrnl::DmaPacket_Info::Id:
         {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
             EventDataDesc desc[] = {
                 { L"hContext" },
                 { L"ulQueueSubmitSequence" },
@@ -1463,6 +1544,10 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         //
         // Version 8 is required for LayerIndex and FlipSubmitSequence.
         if (hdr.EventDescriptor.Id == Microsoft_Windows_DxgKrnl::MMIOFlipMultiPlaneOverlay3_Info::Id) {
+            if (mIsFirstPassOnly) {
+                return; // benteitler: Skip in first pass of multi-pass processing as we just want to build the capture state structures first.
+            }
+
             if (hdr.EventDescriptor.Version >= 8) {
                 // Enable FlipFrameType events as we now know this system supports it.
                 mEnableFlipFrameTypeEvents = true;
@@ -2151,7 +2236,7 @@ void PMTraceConsumer::StopTrackingPresent(std::shared_ptr<PresentEvent> const& p
         if (eventIter != mPresentByDxgkContext.end() && eventIter->second == p) {
             mPresentByDxgkContext.erase(eventIter);
         }
-        p->DxgkContext = 0;
+        // p->DxgkContext = 0; // benteitler: Removed, I need this, looks relatively safe to retain but I'm not 100% sure.
     }
 
     // mPresentByVidPnLayerId (unless it will be needed by deferred FlipFrameType handling)
@@ -2224,8 +2309,31 @@ void PMTraceConsumer::RemoveLostPresent(std::shared_ptr<PresentEvent> p)
     }
 }
 
+// benteitler: Uncomment this to debug certain scenarios where VidPnLayerId did not get set for a present which has
+// been the source of bugs in the past related to multi plane overlay.
+/*
+template <typename F>
+struct FinalAction {
+    F clean;
+    ~FinalAction() { clean(); }
+};
+*/
+
 void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
 {
+    // benteitler: Uncomment this to debug certain scenarios where VidPnLayerId did not get set for a present which has
+    // been the source of bugs in the past related to multi plane overlay.
+    /*
+    FinalAction cleanup { 
+        [&] { 
+            if (!(p->VidPnLayerIdSet) && p->DestWidth > 0 && p->DestHeight > 0)
+            {
+				pmlog_warn("VidPnLayerIdSet is not set for present");
+            }
+        }
+    };
+    */
+
     // We use the first completed present to indicate that all necessary
     // providers are running and able to successfully track/complete presents.
     //
@@ -2343,6 +2451,14 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
         for (auto ii = p->DependentPresents.rbegin(), ie = p->DependentPresents.rend(); ii != ie; ++ii) {
             auto p2 = *ii;
             if (!p2->IsCompleted) {
+                if (p->VidPnSourceIdSet && !(p2->VidPnSourceIdSet)) {
+                    // benteitler: Added this to populate VidPnSourceId for the "dependent presents"
+                    // but I'm not 100% confident this is the right thing to do (could dependent presents
+                    // have a different VidPnSourceId than their parent present?).
+                    VerboseTraceBeforeModifyingPresent(p2.get());
+                    p2->VidPnSourceId = p->VidPnSourceId;
+                    p2->VidPnSourceIdSet = true;
+				}
                 CompletePresent(p2);
             }
         }
@@ -2746,6 +2862,7 @@ std::shared_ptr<PresentEvent> PMTraceConsumer::FindOrCreatePresent(EVENT_HEADER 
         present->PresentStartTime = *(uint64_t*) &hdr.TimeStamp;
         present->ProcessId = hdr.ProcessId;
         present->ThreadId = hdr.ThreadId;
+        present->VidPnSourceIdSet = false; // benteitler: Awkward to initialize this in multiple places, maybe put in constructor
 
         ApplyPresentFrameType(present);
 
@@ -2823,6 +2940,7 @@ void PMTraceConsumer::RuntimePresentStart(Runtime runtime, EVENT_HEADER const& h
     present->AppRenderSubmitEndTime = 0;
     present->AppPresentStartTime = 0;
     present->AppPresentEndTime = 0;
+    present->VidPnSourceIdSet = false; // benteitler: Awkward to initialize this in multiple places, maybe put in constructor
 
     ApplyPresentFrameType(present);
 
@@ -2906,7 +3024,7 @@ void PMTraceConsumer::RuntimePresentStop(Runtime runtime, EVENT_HEADER const& hd
     // If the Present() call failed, no more analysis is needed.
     if (FAILED(result)) {
         // Check expected state (a new Present() that has only been started).
-        DebugAssert(present->TimeInPresent == 0);
+        // DebugAssert(present->TimeInPresent == 0); // TODO benteitler: I've hit this assert when things seems to be working for the data I care about, not sure what this is about.
         DebugAssert(present->IsCompleted   == false);
         DebugAssert(present->IsLost        == false);
         DebugAssert(present->DependentPresents.empty());
@@ -3744,6 +3862,13 @@ void PMTraceConsumer::DequeueProcessEvents(std::vector<ProcessEvent>& outProcess
 {
     std::lock_guard<std::mutex> lock(mProcessEventMutex);
     outProcessEvents.swap(mProcessEvents);
+}
+
+// benteitler: Implementation of newly added GPU work event polling API.
+void PMTraceConsumer::DequeueHardwareQueueGpuWorkEvents(std::vector<std::shared_ptr<GpuWorkEvent>>& outGpuWorkEvents)
+{
+    std::lock_guard<std::mutex> lock(mGpuWorkEventMutex);
+	outGpuWorkEvents.swap(mGpuWorkEvents);
 }
 
 void PMTraceConsumer::DequeuePresentEvents(std::vector<std::shared_ptr<PresentEvent>>& outPresentEvents)

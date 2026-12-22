@@ -405,6 +405,14 @@ void CALLBACK EventRecordCallback(EVENT_RECORD* pEventRecord)
         session->mPMConsumer->HandleDXGKEvent(pEventRecord);
         return;
     }
+    else if (session->mPMConsumer->mIsFirstPassOnly)
+    {
+        // benteitler: Only parse the DXGK events in the first pass node to extract
+        // some capture state metadata needed for circular traces where this information is at the
+        // end of the trace instead of the start which is the typical case for live sessions.
+        return;
+    }
+
     if (hdr.ProviderId == Microsoft_Windows_DXGI::GUID) {
         session->mPMConsumer->HandleDXGIEvent(pEventRecord);
         return;
@@ -912,6 +920,7 @@ ULONG EnableProvidersListing(
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Context_DCStart>();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Context_Start>();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Context_Stop>();
+        provider.AddEvent<Microsoft_Windows_DxgKrnl::NodeMetadata_Info>(); // benteitler: Added this, seems like it was an oversight!?
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Device_DCStart>();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Device_Start>();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Device_Stop>();
@@ -936,6 +945,7 @@ ULONG EnableProvidersListing(
         provider.ClearFilter();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Context_DCStart>();
         provider.AddEvent<Microsoft_Windows_DxgKrnl::Device_DCStart>();
+        provider.AddEvent<Microsoft_Windows_DxgKrnl::NodeMetadata_Info>(); // benteitler: Added this, seems like it was an oversight!?
         status = provider.Enable(sessionHandle, Microsoft_Windows_DxgKrnl::GUID,
             "Microsoft-Windows-DxgKrnl", EVENT_CONTROL_CODE_CAPTURE_STATE);
         if (status != ERROR_SUCCESS) return status;
