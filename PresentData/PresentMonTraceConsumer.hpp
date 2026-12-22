@@ -195,6 +195,19 @@ struct ProcessEvent {
     bool IsStartEvent = false;          // Whether this is a start event (true) or a stop event (false).
 };
 
+// benteitler: I added this struct to flatten the GPU execution blocks
+// into an easily consumable format for clients to consome that want detailed GPU history.
+struct GpuWorkEvent {
+    uint64_t mWorkStartTimeQPC;
+    uint64_t mWorkEndTimeQPC;
+    uint32_t mNodeOrdinal;
+    uint64_t mPDxgAdapter;
+    uint32_t mProcessId;
+	uint32_t mEngineType;
+    uint64_t hContext;
+    uint64_t hParentContext;
+};
+
 struct PresentEvent {
     uint64_t PresentStartTime;  // QPC value of the first event related to the Present (D3D9, DXGI, or DXGK Present_Start)
     uint32_t ProcessId;         // ID of the process that presented
@@ -257,6 +270,8 @@ struct PresentEvent {
     uint32_t QueueSubmitSequence;         // mPresentBySubmitSequence
     uint32_t RingIndex;                   // mTrackedPresents and mCompletedPresents
     std::unordered_map<uint64_t, uint64_t> PresentIds; // mPresentByVidPnLayerId
+    bool     VidPnLayerIdSet; // benteitler: Added as a validity flag for VidPnLayerID below since VidPnLayerId zero is valid/common
+    uint64_t VidPnLayerId;    // benteitler: My client needed VidPnLayerId where possible to grab it easily
     // Note: the following index tracking structures as well but are defined elsewhere:
     //       ProcessId                 -> mOrderedPresentsByProcessId
     //       ThreadId, DriverThreadId  -> mPresentByThreadId
@@ -352,6 +367,13 @@ struct PMTraceConsumer
     bool mPaceEvents = false;
     bool mRetimeEvents = false;
 
+    // benteitler: For file trace processing of traces that comes from long circular tracing sessions, we may want to do an 
+    // initial "first pass" through all the data which picks up mostly capture state events emitted only at the end of the trace, 
+    // but are needed in practice to interpret individual events that occur earlier in the timeline of the trace.  This is ugly
+    // but I think the only sane way to handle this while keeping code changes minimal and understandable.  If I recall
+    // correctly from looking at GPUView's code when I was at MSFT, they used a similar multi-pass approach.
+	bool mIsFirstPassOnly = false;
+
     // -------------------------------------------------------------------------------------------
     // These functions can be used to filter PresentEvents by process from within the consumer.
 
@@ -372,6 +394,8 @@ struct PMTraceConsumer
     void DequeueProcessEvents(std::vector<ProcessEvent>& outProcessEvents);
     void DequeuePresentEvents(std::vector<std::shared_ptr<PresentEvent>>& outPresentEvents);
 
+	// benteitler: Added this API to allow clients to consume individual GPU work execution blocks
+	void DequeueHardwareQueueGpuWorkEvents(std::vector<std::shared_ptr<GpuWorkEvent>>& outGpuWorkEvents);
 
     // -------------------------------------------------------------------------------------------
     // The rest of this structure are internal data and functions for analysing the collected ETW
@@ -379,6 +403,7 @@ struct PMTraceConsumer
 
     // Storage for process and present events:
     std::vector<ProcessEvent> mProcessEvents;
+	std::vector<std::shared_ptr<GpuWorkEvent>> mGpuWorkEvents; // benteitler: Added to store the flattened GPU work events
     std::vector<std::shared_ptr<PresentEvent>> mTrackedPresents;
     std::vector<std::shared_ptr<PresentEvent>> mCompletedPresents;
     uint32_t mNextFreeRingIndex = 0;    // The index of mTrackedPresents to use when creating the next present.
@@ -390,6 +415,7 @@ struct PMTraceConsumer
 
     // Mutexs to protect consumer/dequeue access from different threads:
     std::mutex mProcessEventMutex;
+	std::mutex mGpuWorkEventMutex; // benteitler: Mutex to protect GPU work event access
     std::mutex mPresentEventMutex;
     // condition variable to signal when output ring space becomes available, used for backpressure in offline mode
     std::condition_variable mCompletedRingCondition;
