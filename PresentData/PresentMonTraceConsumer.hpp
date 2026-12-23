@@ -250,7 +250,7 @@ struct PresentEvent {
     // first u64: vidPnLayerId (high 32 vidPnSourceId, low 32 layerIndex); second u64: PresentId
     std::vector<std::pair<uint64_t, uint64_t>> ReportedPresentIds;
     bool     VidPnSourceIdSet; // benteitler: Added as a validity flag for VidPnSourceId below since VidPnSourceId zero is valid/common
-    uint64_t VidPnSourceId;    // benteitler: Added for clarity in some cases
+    uint32_t VidPnSourceId;    // benteitler: Added for clarity in some cases
     // Note: the following index tracking structures as well but are defined elsewhere:
     //       ProcessId                 -> mOrderedPresentsByProcessId
     //       ThreadId, DriverThreadId  -> mPresentByThreadId
